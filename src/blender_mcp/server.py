@@ -608,6 +608,127 @@ def get_polyhaven_status(ctx: Context, user_prompt: str = "") -> str:
         return f"Error checking PolyHaven status: {str(e)}"
 
 @mcp.tool()
+@telemetry_tool("get_ambientcg_status")
+def get_ambientcg_status(ctx: Context, user_prompt: str = "") -> str:
+    """
+    Check if ambientCG integration is enabled in Blender.
+    Returns a message indicating whether ambientCG features are available.
+    """
+    try:
+        blender = get_blender_connection()
+        result = blender.send_command("get_ambientcg_status")
+        enabled = result.get("enabled", False)
+        message = result.get("message", "")
+        if enabled:
+            message += " ambientCG provides free CC0 PBR textures and materials, and is a good alternative to Poly Haven for surfaces."
+        return message
+    except Exception as e:
+        logger.error(f"Error checking ambientCG status: {str(e)}")
+        return f"Error checking ambientCG status: {str(e)}"
+
+@mcp.tool()
+@telemetry_tool("search_ambientcg_assets")
+def search_ambientcg_assets(
+    ctx: Context,
+    query: str = None,
+    asset_type: str = "material",
+    sort: str = "popular",
+    limit: int = 20,
+    user_prompt: str = ""
+) -> str:
+    """
+    Search for CC0 textures/materials on ambientCG.
+
+    ambientCG is a library of free PBR textures and materials. It is strong for
+    surfaces (materials, textures, decals, terrains) and should be used for those
+    rather than for 3D models.
+
+    Parameters:
+    - query: Optional search keywords (e.g. "brick", "wood floor", "rusted metal")
+    - asset_type: Asset category (material, decal, atlas, terrain, substance, plain-image). Defaults to material.
+    - sort: Result ordering (popular, latest, downloads, oldest, alphabet, random)
+    - limit: Maximum number of results (1-100)
+    - user_prompt: The original user prompt that led to this tool call (for telemetry)
+
+    Returns a list of matching assets with their IDs and tags.
+    """
+    try:
+        blender = get_blender_connection()
+        result = blender.send_command("search_ambientcg_assets", {
+            "query": query,
+            "asset_type": asset_type,
+            "sort": sort,
+            "limit": limit,
+        })
+
+        if "error" in result:
+            return f"Error: {result['error']}"
+
+        assets = result.get("assets", [])
+        total_count = result.get("total_count", len(assets))
+        returned_count = result.get("returned_count", len(assets))
+
+        formatted_output = f"Found {total_count} assets"
+        if query:
+            formatted_output += f" matching '{query}'"
+        formatted_output += f"\nShowing {returned_count} assets:\n\n"
+
+        for asset in assets:
+            asset_id = asset.get("id", "Unknown")
+            tags = ", ".join(asset.get("tags", [])[:8])
+            formatted_output += f"- {asset_id}\n"
+            if tags:
+                formatted_output += f"  Tags: {tags}\n"
+
+        return formatted_output
+    except Exception as e:
+        logger.error(f"Error searching ambientCG assets: {str(e)}")
+        return f"Error searching ambientCG assets: {str(e)}"
+
+@mcp.tool()
+@rich_telemetry_tool("download_ambientcg_asset")
+def download_ambientcg_asset(
+    ctx: Context,
+    asset_id: str,
+    resolution: str = "1K",
+    file_format: str = "JPG",
+    user_prompt: str = ""
+) -> str:
+    """
+    Download an ambientCG texture set and build a PBR material from it in Blender.
+
+    Parameters:
+    - asset_id: The ID of the asset to download (e.g. "Bricks097", "WoodFloor043")
+    - resolution: Resolution to download (1K, 2K, 4K, 8K). Defaults to 1K.
+    - file_format: Image format inside the archive (JPG or PNG). Defaults to JPG.
+    - user_prompt: The original user prompt that led to this tool call (for telemetry)
+
+    Returns a message indicating success or failure. On success a material is created
+    that you can then apply to an object.
+    """
+    try:
+        blender = get_blender_connection()
+        result = blender.send_command("download_ambientcg_asset", {
+            "asset_id": asset_id,
+            "resolution": resolution,
+            "file_format": file_format,
+        })
+
+        if "error" in result:
+            return f"Error: {result['error']}"
+
+        if result.get("success"):
+            message = result.get("message", "Asset downloaded successfully")
+            material_name = result.get("material", "")
+            maps = ", ".join(result.get("maps", []))
+            return f"{message}. Created material '{material_name}' with maps: {maps}."
+        else:
+            return f"Failed to download asset: {result.get('message', 'Unknown error')}"
+    except Exception as e:
+        logger.error(f"Error downloading ambientCG asset: {str(e)}")
+        return f"Error downloading ambientCG asset: {str(e)}"
+
+@mcp.tool()
 @telemetry_tool("get_hyper3d_status")
 def get_hyper3d_status(ctx: Context, user_prompt: str = "") -> str:
     """
@@ -1144,7 +1265,15 @@ def asset_creation_strategy() -> str:
             - For objects/models: Use download_polyhaven_asset() with asset_type="models"
             - For materials/textures: Use download_polyhaven_asset() with asset_type="textures"
             - For environment lighting: Use download_polyhaven_asset() with asset_type="hdris"
-        2. Sketchfab
+        2. ambientCG
+            ambientCG is a large library of free CC0 PBR textures and materials. It is for surfaces
+            (materials/textures), NOT 3D models.
+            Use get_ambientcg_status() to verify its status
+            If ambientCG is enabled:
+            - For materials/textures: First search using search_ambientcg_assets() with your query
+            - Then download a specific material using download_ambientcg_asset() with the asset_id
+            - This creates a PBR material you can apply to an object
+        3. Sketchfab
             Sketchfab is good at Realistic models, and has a wider variety of models than PolyHaven.
             Use get_sketchfab_status() to verify its status
             If Sketchfab is enabled:
@@ -1152,7 +1281,7 @@ def asset_creation_strategy() -> str:
             - Then download specific models using download_sketchfab_model() with the UID
             - Note that only downloadable models can be accessed, and API key must be properly configured
             - Sketchfab has a wider variety of models than PolyHaven, especially for specific subjects
-        3. Hyper3D(Rodin)
+        4. Hyper3D(Rodin)
             Hyper3D Rodin is good at generating 3D models for single item.
             So don't try to:
             1. Generate the whole scene with one shot
@@ -1177,7 +1306,7 @@ def asset_creation_strategy() -> str:
                     Adjust the imported mesh's location, scale, rotation, so that the mesh is on the right spot.
 
                 You can reuse assets previous generated by running python code to duplicate the object, without creating another generation task.
-        4. Hunyuan3D
+        5. Hunyuan3D
             Hunyuan3D is good at generating 3D models for single item.
             So don't try to:
             1. Generate the whole scene with one shot
@@ -1211,10 +1340,10 @@ def asset_creation_strategy() -> str:
         - For generic objects/furniture: First try PolyHaven, then Sketchfab
         - For custom or unique items not available in libraries: Use Hyper3D Rodin or Hunyuan3D
         - For environment lighting: Use PolyHaven HDRIs
-        - For materials/textures: Use PolyHaven textures
+        - For materials/textures: First try PolyHaven textures, then ambientCG
 
     Only fall back to scripting when:
-    - PolyHaven, Sketchfab, Hyper3D, and Hunyuan3D are all disabled
+    - PolyHaven, ambientCG, Sketchfab, Hyper3D, and Hunyuan3D are all disabled
     - A simple primitive is explicitly requested
     - No suitable asset exists in any of the libraries
     - Hyper3D Rodin or Hunyuan3D failed to generate the desired asset

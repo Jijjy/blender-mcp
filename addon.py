@@ -295,6 +295,15 @@ class BlenderMCPServer:
             }
             handlers.update(polyhaven_handlers)
 
+        # Add ambientCG handlers only if enabled
+        if bpy.context.scene.blendermcp_use_ambientcg:
+            ambientcg_handlers = {
+                "get_ambientcg_status": self.get_ambientcg_status,
+                "search_ambientcg_assets": self.search_ambientcg_assets,
+                "download_ambientcg_asset": self.download_ambientcg_asset,
+            }
+            handlers.update(ambientcg_handlers)
+
         # Add Hyper3d handlers only if enabled
         if bpy.context.scene.blendermcp_use_hyper3d:
             polyhaven_handlers = {
@@ -1207,6 +1216,203 @@ class BlenderMCPServer:
                             2. Check the 'Use assets from Poly Haven' checkbox
                             3. Restart the connection to Claude"""
         }
+
+    #region ambientCG
+    def get_ambientcg_status(self):
+        """Get the current status of ambientCG integration"""
+        enabled = bpy.context.scene.blendermcp_use_ambientcg
+        if enabled:
+            return {"enabled": True, "message": "ambientCG integration is enabled and ready to use."}
+        else:
+            return {
+                "enabled": False,
+                "message": """ambientCG integration is currently disabled. To enable it:
+                            1. In the 3D Viewport, find the BlenderMCP panel in the sidebar (press N if hidden)
+                            2. Check the 'Use assets from ambientCG' checkbox
+                            3. Restart the connection to Claude"""
+            }
+
+    def search_ambientcg_assets(self, query=None, asset_type="material", sort="popular", limit=20):
+        """Search for CC0 textures/materials on ambientCG with optional filtering"""
+        try:
+            limit = max(1, min(int(limit), 100))
+            params = {
+                "type": asset_type,
+                "sort": sort,
+                "limit": limit,
+                "include": "tags",
+            }
+            if query:
+                params["q"] = query
+            response = requests.get(
+                "https://ambientcg.com/api/v3/assets", params=params, headers=REQ_HEADERS
+            )
+            if response.status_code != 200:
+                return {"error": f"ambientCG API returned status {response.status_code}"}
+
+            data = response.json()
+            assets = data.get("assets", [])
+            results = [
+                {"id": a.get("id"), "tags": a.get("tags", [])}
+                for a in assets
+            ]
+            return {
+                "assets": results,
+                "total_count": data.get("totalResults", len(results)),
+                "returned_count": len(results),
+            }
+        except Exception as e:
+            return {"error": f"Failed to search ambientCG assets: {str(e)}"}
+
+    def download_ambientcg_asset(self, asset_id, resolution="1K", file_format="JPG"):
+        """Download an ambientCG texture set and build a PBR material from it"""
+        try:
+            resolution = str(resolution).upper()
+            file_format = str(file_format).upper()
+            attribute = f"{resolution}-{file_format}"
+
+            # Look up the available download variants for this asset
+            api_response = requests.get(
+                "https://ambientcg.com/api/v3/assets",
+                params={"id": asset_id, "include": "downloads"},
+                headers=REQ_HEADERS,
+            )
+            if api_response.status_code != 200:
+                return {"error": f"Failed to query asset: status {api_response.status_code}"}
+
+            assets = api_response.json().get("assets", [])
+            if not assets:
+                return {"error": f"Asset '{asset_id}' not found on ambientCG"}
+
+            downloads = assets[0].get("downloads", [])
+            match = next((d for d in downloads if d.get("attributes") == attribute), None)
+            if not match:
+                available = sorted({d.get("attributes") for d in downloads if d.get("attributes")})
+                return {
+                    "error": f"Variant '{attribute}' not available for {asset_id}. "
+                             f"Available: {', '.join(available) if available else 'none'}"
+                }
+
+            # Download the zip archive containing the texture maps
+            zip_response = requests.get(match["url"], headers=REQ_HEADERS)
+            if zip_response.status_code != 200:
+                return {"error": f"Failed to download asset: status {zip_response.status_code}"}
+
+            temp_dir = tempfile.mkdtemp()
+            try:
+                with zipfile.ZipFile(io.BytesIO(zip_response.content)) as zf:
+                    zf.extractall(temp_dir)
+
+                # Map the ambientCG file-name suffix to a canonical map type.
+                # Files are named like "Bricks097_1K-JPG_Color.jpg".
+                image_exts = (".jpg", ".jpeg", ".png", ".exr", ".tif", ".tiff")
+                suffix_to_map = {
+                    "color": "color",
+                    "diffuse": "color",
+                    "albedo": "color",
+                    "roughness": "roughness",
+                    "metalness": "metallic",
+                    "metallic": "metallic",
+                    "normalgl": "normal",
+                    "displacement": "displacement",
+                    "height": "displacement",
+                    "opacity": "opacity",
+                    "emission": "emission",
+                }
+
+                downloaded_maps = {}
+                for file_name in sorted(os.listdir(temp_dir)):
+                    ext = os.path.splitext(file_name)[1].lower()
+                    if ext not in image_exts:
+                        continue
+                    suffix = os.path.splitext(file_name)[0].split("_")[-1].lower()
+                    # Prefer the OpenGL normal map; fall back to DirectX only if needed.
+                    if suffix == "normaldx" and "normal" not in downloaded_maps:
+                        map_type = "normal"
+                    else:
+                        map_type = suffix_to_map.get(suffix)
+                    if not map_type:
+                        continue
+
+                    image = bpy.data.images.load(os.path.join(temp_dir, file_name))
+                    image.name = f"{asset_id}_{map_type}"
+                    image.pack()
+                    if map_type == "color":
+                        with suppress(Exception):
+                            image.colorspace_settings.name = 'sRGB'
+                    else:
+                        with suppress(Exception):
+                            image.colorspace_settings.name = 'Non-Color'
+                    downloaded_maps[map_type] = image
+
+                if not downloaded_maps:
+                    return {"error": "No usable texture maps found in the downloaded archive"}
+
+                # Build the material
+                mat = bpy.data.materials.new(name=asset_id)
+                mat.use_nodes = True
+                nodes = mat.node_tree.nodes
+                links = mat.node_tree.links
+                for node in nodes:
+                    nodes.remove(node)
+
+                output = nodes.new(type='ShaderNodeOutputMaterial')
+                output.location = (300, 0)
+                principled = nodes.new(type='ShaderNodeBsdfPrincipled')
+                principled.location = (0, 0)
+                links.new(principled.outputs[0], output.inputs[0])
+
+                tex_coord = nodes.new(type='ShaderNodeTexCoord')
+                tex_coord.location = (-800, 0)
+                mapping = nodes.new(type='ShaderNodeMapping')
+                mapping.location = (-600, 0)
+                mapping.vector_type = 'TEXTURE'
+                links.new(tex_coord.outputs['UV'], mapping.inputs['Vector'])
+
+                x_pos, y_pos = -400, 300
+                for map_type, image in downloaded_maps.items():
+                    tex_node = nodes.new(type='ShaderNodeTexImage')
+                    tex_node.location = (x_pos, y_pos)
+                    tex_node.image = image
+                    links.new(mapping.outputs['Vector'], tex_node.inputs['Vector'])
+
+                    if map_type == "color":
+                        links.new(tex_node.outputs['Color'], principled.inputs['Base Color'])
+                    elif map_type == "roughness":
+                        links.new(tex_node.outputs['Color'], principled.inputs['Roughness'])
+                    elif map_type == "metallic":
+                        links.new(tex_node.outputs['Color'], principled.inputs['Metallic'])
+                    elif map_type == "opacity":
+                        with suppress(Exception):
+                            links.new(tex_node.outputs['Color'], principled.inputs['Alpha'])
+                    elif map_type == "emission":
+                        with suppress(Exception):
+                            links.new(tex_node.outputs['Color'], principled.inputs['Emission Color'])
+                    elif map_type == "normal":
+                        normal_map = nodes.new(type='ShaderNodeNormalMap')
+                        normal_map.location = (x_pos + 200, y_pos)
+                        links.new(tex_node.outputs['Color'], normal_map.inputs['Color'])
+                        links.new(normal_map.outputs['Normal'], principled.inputs['Normal'])
+                    elif map_type == "displacement":
+                        disp_node = nodes.new(type='ShaderNodeDisplacement')
+                        disp_node.location = (x_pos + 200, y_pos - 200)
+                        links.new(tex_node.outputs['Color'], disp_node.inputs['Height'])
+                        links.new(disp_node.outputs['Displacement'], output.inputs['Displacement'])
+
+                    y_pos -= 250
+
+                return {
+                    "success": True,
+                    "message": f"Texture {asset_id} ({attribute}) imported as material",
+                    "material": mat.name,
+                    "maps": list(downloaded_maps.keys()),
+                }
+            finally:
+                with suppress(Exception):
+                    shutil.rmtree(temp_dir)
+        except Exception as e:
+            return {"error": f"Failed to download ambientCG asset: {str(e)}"}
+    #endregion
 
     #region Hyper3D
     def get_hyper3d_status(self):
@@ -2500,6 +2706,7 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
 
         layout.prop(scene, "blendermcp_port")
         layout.prop(scene, "blendermcp_use_polyhaven", text="Use assets from Poly Haven")
+        layout.prop(scene, "blendermcp_use_ambientcg", text="Use assets from ambientCG")
 
         layout.prop(scene, "blendermcp_use_hyper3d", text="Use Hyper3D Rodin 3D model generation")
         if scene.blendermcp_use_hyper3d:
@@ -2642,6 +2849,12 @@ def register():
     bpy.types.Scene.blendermcp_use_polyhaven = bpy.props.BoolProperty(
         name="Use Poly Haven",
         description="Enable Poly Haven asset integration",
+        default=False
+    )
+
+    bpy.types.Scene.blendermcp_use_ambientcg = bpy.props.BoolProperty(
+        name="Use ambientCG",
+        description="Enable ambientCG CC0 texture/material integration",
         default=False
     )
 
@@ -2792,6 +3005,7 @@ def unregister():
     del bpy.types.Scene.blendermcp_server_running
     del bpy.types.Scene.blendermcp_auto_start_server
     del bpy.types.Scene.blendermcp_use_polyhaven
+    del bpy.types.Scene.blendermcp_use_ambientcg
     del bpy.types.Scene.blendermcp_use_hyper3d
     del bpy.types.Scene.blendermcp_hyper3d_mode
     del bpy.types.Scene.blendermcp_hyper3d_api_key
